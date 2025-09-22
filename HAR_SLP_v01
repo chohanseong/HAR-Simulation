@@ -1,0 +1,96 @@
+!wget -O UCI_HAR_Dataset.zip https://archive.ics.uci.edu/ml/machine-learning-databases/00240/UCI%20HAR%20Dataset.zip
+!unzip -oq UCI_HAR_Dataset.zip
+
+import numpy as np
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import Dense, Dropout, Flatten, Layer
+from sklearn.model_selection import train_test_split
+import matplotlib.pyplot as plt
+from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay
+import pandas as pd
+import seaborn as sns
+
+def load_ucihar_data():
+    def load_signals(signal_type):
+        signals = []
+        for axis in ['x', 'y', 'z']:
+            data = np.loadtxt(f"UCI HAR Dataset/train/Inertial Signals/{signal_type}_{axis}_train.txt")
+            signals.append(data)
+        return np.array(signals).transpose(1, 2, 0)
+
+    x_train = load_signals("total_acc")
+    y_train = np.loadtxt("UCI HAR Dataset/train/y_train.txt") - 1
+    return x_train.astype(np.float32), y_train.astype(np.int32)
+
+class TrainableSynapse(Layer):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+
+    def build(self, input_shape):
+        self.y0_p = self.add_weight(name="y0_p", initializer=tf.constant_initializer(-1.3012), trainable=True, dtype=tf.float32)
+        self.A1_p = self.add_weight(name="A1_p", initializer=tf.constant_initializer(0.29224), trainable=True, dtype=tf.float32)
+        self.t1_p = self.add_weight(name="t1_p", initializer=tf.constant_initializer(-0.26736), trainable=True, dtype=tf.float32)
+        self.A2_p = self.add_weight(name="A2_p", initializer=tf.constant_initializer(2.01324), trainable=True, dtype=tf.float32)
+        self.t2_p = self.add_weight(name="t2_p", initializer=tf.constant_initializer(-2.26427), trainable=True, dtype=tf.float32)
+
+        self.y0_d = self.add_weight(name="y0_d", initializer=tf.constant_initializer(-0.6649), trainable=True, dtype=tf.float32)
+        self.A1_d = self.add_weight(name="A1_d", initializer=tf.constant_initializer(0.11207), trainable=True, dtype=tf.float32)
+        self.t1_d = self.add_weight(name="t1_d", initializer=tf.constant_initializer(-0.15894), trainable=True, dtype=tf.float32)
+        self.A2_d = self.add_weight(name="A2_d", initializer=tf.constant_initializer(1.55883), trainable=True, dtype=tf.float32)
+        self.t2_d = self.add_weight(name="t2_d", initializer=tf.constant_initializer(-1.16314), trainable=True, dtype=tf.float32)
+
+        super().build(input_shape)
+
+    def call(self, x):
+        delta = x[:, 1:, :] - x[:, :-1, :]
+
+        def p_func(u):
+            return (self.A1_p * tf.exp(u / self.t1_p) + self.A2_p * tf.exp(u / self.t2_p) + self.y0_p)
+
+        def d_func(u):
+            return (self.A1_d * tf.exp(u / self.t1_d) + self.A2_d * tf.exp(u / self.t2_d) + self.y0_d)
+
+        transformed = tf.where(delta < 0.0, d_func(delta), p_func(delta))
+        first_step = p_func(x[:, :1, :])
+        
+        return tf.concat([first_step, transformed], axis=1)
+
+def create_model():
+    model = Sequential()
+    model.add(TrainableSynapse(name="synapse_layer"))
+    model.add(Flatten())
+    model.add(Dense(6, activation='softmax'))
+    return model
+
+x_data, y_data = load_ucihar_data()
+x_train, x_val, y_train, y_val = train_test_split(x_data, y_data, test_size=0.2, random_state=42)
+
+model = create_model()
+model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
+
+early_stopping = tf.keras.callbacks.EarlyStopping(monitor='val_accuracy', patience=1000, restore_best_weights=True)
+history = model.fit(x_train, y_train, validation_data=(x_val, y_val), epochs=200, batch_size=128, callbacks=[early_stopping])
+
+y_pred = np.argmax(model.predict(x_val), axis=1)
+cm = confusion_matrix(y_val, y_pred)
+
+activity_labels = ['WALK','UP','DOWN','SIT','STAND','LAY']
+cm_df = pd.DataFrame(cm, index=activity_labels, columns=activity_labels)
+cm_df.to_csv("confusion_matrix.csv", encoding="utf-8-sig")
+
+ConfusionMatrixDisplay(cm).plot(cmap=plt.cm.Blues)
+plt.title("Confusion Matrix (Best Model)")
+plt.show()
+
+output_weights = model.layers[-1].get_weights()[0]
+neuron_names = [f"N{i}" for i in range(output_weights.shape[0])]
+weights_df = pd.DataFrame(output_weights, index=neuron_names, columns=activity_labels)
+weights_df.to_csv("output_weight_matrix.csv", encoding="utf-8-sig")
+
+plt.figure(figsize=(8,6))
+
+sns.heatmap(output_weights, cmap="coolwarm", vmin=-1, vmax=1, yticklabels=neuron_names, xticklabels=activity_labels)
+plt.title("Output Weight Matrix")
+plt.tight_layout()
+plt.show()
